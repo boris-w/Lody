@@ -62,6 +62,48 @@ it('keeps the Stop target available before any transcript bodies load', async ()
   }
 });
 
+it('can leave one long reply during decoding and reopen it without a partial body', async () => {
+  const history = buildFixtureHistory(1);
+  history[1]!.items = Array.from({ length: 320 }, (_, index) => ({
+    type: 'text' as const,
+    text: String(index),
+  }));
+  const doc = buildSessionDoc(history);
+  const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });
+  const idle = createManualIdle();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const view = createConversationViewFromReader(data.history, {
+    sessionId: FIXTURE_SESSION_ID,
+    tailKeep: 0,
+    scheduleIdle: idle.scheduleIdle,
+    yieldToEventLoop: () => {
+      entered.resolve();
+      return resume.promise;
+    },
+  });
+  try {
+    await flushReaderChanges();
+    idle.runAll();
+    await view.ready;
+    const first = view.acquireRange(1, 2);
+    await Promise.race([entered.promise, first.ready]);
+    expect(view.turn(1)).toBeUndefined();
+    first.release();
+    resume.resolve();
+    await first.ready;
+    expect(view.turn(1)).toBeUndefined();
+    const next = view.acquireRange(1, 2);
+    await next.ready;
+    expect(view.turn(1)?.items).toEqual(history[1]!.items);
+    next.release();
+  } finally {
+    resume.resolve();
+    view.dispose();
+    data.dispose();
+  }
+});
+
 it('yields to input within a large catch-up hydration batch and cancels the unread remainder', async () => {
   const doc = buildSessionDoc(buildFixtureHistory(10));
   const data = createLoroSessionData({ doc, sessionId: FIXTURE_SESSION_ID });

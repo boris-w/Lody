@@ -89,6 +89,8 @@
   preserves unchanged facts and yields before history backfill; held edits invalidate
   stale facts without deriving bodies. Body batches yield by elapsed work as well as
   item/turn counts, retaining asynchronous read concurrency and epoch fencing.
+  Pass the view scheduler and cancellation checks into long display reads. Only
+  complete projections may enter the display cache.
 - `lastUpdateAt` stamps backend change notifications only, never opening,
   hydration or paging. It stays in memory and never bumps `version`. Liveness UI
   must not persist it or move `endedAt` while a turn streams, and must count it

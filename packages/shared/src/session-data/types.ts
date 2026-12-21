@@ -178,6 +178,12 @@ export interface SessionModelSummaryReader {
     | undefined;
 }
 
+/** Optional scheduling for long display reads. A cancelled read is discarded by its owner. */
+export type SessionDisplayReadWork = {
+  yieldToEventLoop(): Promise<void>;
+  isCancelled(): boolean;
+};
+
 /** Authoritative reads. In-process storage returns synchronously; the display
  * cache also accepts delayed reads and fences their results against events. */
 export interface SessionHistoryReader {
@@ -199,7 +205,10 @@ export interface SessionHistoryReader {
    * summary, not a transcript. Never use this for export, copy, hashes or writes.
    * Returned values may be structurally shared; treat them as read-only.
    * Advertise only together with readSubagentRun. */
-  readTurnForDisplay?(turnId: string): SessionTurnRead | Promise<SessionTurnRead>;
+  readTurnForDisplay?(
+    turnId: string,
+    work?: SessionDisplayReadWork
+  ): SessionTurnRead | Promise<SessionTurnRead>;
   /**
    * The turn with only its items of `itemTypes`, in order: for a business-fact
    * derivation that reads nothing else of the body. Never use this for export,
