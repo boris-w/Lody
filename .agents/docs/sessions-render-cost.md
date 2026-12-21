@@ -34,8 +34,11 @@ this page is the full text of the rules summarised there.
   Pending local operations invalidate the cached projection. Complete stored
   reads and writes never use these display caches.
 - Hydration and live replacement yield between body reads after an elapsed work budget
-  of 4 ms, in addition to turn/item limits. Asynchronous reads still launch concurrently;
-  a single synchronous Loro import or body conversion remains indivisible.
+  of 4 ms, in addition to turn/item limits. Asynchronous reads still launch concurrently.
+  Within one cold Loro turn, scheduled reads yield every 128 items. A single-slot
+  range decodes each ordinary item without repeatedly exporting its map. Task
+  previews keep their bounded projection. A cancelled or invalidated read discards
+  its partial list. Snapshot import and individual item decoding remain synchronous.
 - Each mounted chat surface keeps a stable imperative ref. Event wrappers for
   browser, simulator, fork, annotation submission, comments, PR/changes and session
   navigation read the latest committed handlers. Toolbar objects and slots retain

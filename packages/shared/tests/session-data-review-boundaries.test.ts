@@ -245,6 +245,56 @@ it('unknown failure after tail replacement reaches the indeterminate phase', asy
   expect(writer.read('replacement')).toBeDefined();
 });
 
+it('restarts a sliced display read after a prefix edit and keeps full exports independent', async () => {
+  const doc = new LoroDoc();
+  const writer = createHistoryWriter(doc);
+  writer.append({
+    id: 'long',
+    role: 'assistant',
+    timestamp: 'synthetic',
+    items: Array.from({ length: 320 }, (_, index) => ({
+      type: 'tool_call' as const,
+      toolCallId: String(index),
+      status: 'completed' as const,
+      kind: 'execute' as const,
+      title: 'Synthetic command',
+      content: [
+        { type: 'content' as const, content: { type: 'text' as const, text: String(index) } },
+      ],
+    })),
+  });
+  doc.commit();
+  const data = createLoroSessionData({ doc, sessionId, writer });
+  const items = (doc.getList('history').get(0) as LoroMap).get('items') as LoroList;
+  const first = items.get(0) as LoroMap;
+  const last = items.get(items.length - 1) as LoroMap;
+  const toJSON = LoroMap.prototype.toJSON;
+  const guard = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(function (this: LoroMap) {
+    if (this.id === first.id || this.id === last.id) throw new Error('per-tool map export');
+    return toJSON.call(this);
+  });
+  try {
+    const old = data.history.readTurn('long');
+    let edited = false;
+    const display = await data.history.readTurnForDisplay('long', {
+      isCancelled: () => false,
+      async yieldToEventLoop() {
+        if (edited) return;
+        edited = true;
+        first.set('title', 'revised prefix');
+        last.set('title', 'revised suffix');
+        doc.commit();
+      },
+    });
+    expect(display).not.toEqual(old);
+    expect(display).toEqual(data.history.readTurn('long'));
+    expect(data.history.readTurnForDisplay('long')).toEqual(display);
+  } finally {
+    guard.mockRestore();
+    data.dispose();
+  }
+});
+
 it('reads display task summaries without materializing child bodies and loads one exact run on demand', () => {
   const doc = new LoroDoc();
   const writer = createHistoryWriter(doc);

@@ -266,8 +266,14 @@ export function createConversationViewFromReader(
           readRun: reader.readSubagentRun.bind(reader),
         }
       : undefined;
-  const readBody = (id: string) =>
-    displayReader ? displayReader.readTurn(id) : reader.readTurn(id);
+  const readBody = (id: string, cancelled?: () => boolean) => {
+    if (!displayReader) return reader.readTurn(id);
+    const token = turnToken(id);
+    return displayReader.readTurn(id, {
+      yieldToEventLoop,
+      isCancelled: () => !acceptsToken(id, token) || !!cancelled?.(),
+    });
+  };
   const displayBody = (read: Extract<SessionTurnRead, { state: 'ready' }>): SessionHistory => {
     const turn = read.turn as unknown as SessionHistory;
     if (!displayReader) return turn;
@@ -522,7 +528,7 @@ export function createConversationViewFromReader(
               if (disposed || cancelled?.()) return;
               sliceStarted = workNow();
             }
-            const read = Promise.resolve(readBody(id));
+            const read = Promise.resolve(readBody(id, cancelled));
             // Observe rejections during yields; Promise.all still propagates them.
             void read.catch(() => {});
             pendingReads.push(read);
@@ -1815,7 +1821,7 @@ export function createConversationViewFromReader(
     const isCancelled = options.isCancelled;
     const selectItems = reader.readTurnSelectingItems?.bind(reader);
     const read = (id: string) =>
-      itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id);
+      itemTypes && selectItems ? selectItems(id, itemTypes) : readBody(id, isCancelled);
     await ready;
     if (disposed || isCancelled?.())
       return { bodies: new Map<string, SessionHistory>(), stale: false };

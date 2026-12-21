@@ -46,6 +46,7 @@ import {
   type EditableTailPlan,
 } from './planner';
 import type {
+  SessionDisplayReadWork,
   SessionEditableTailResult,
   SessionImportResult,
   SessionHistoryCommands,
@@ -60,6 +61,7 @@ import type { SessionDirectoryRow, SessionTurn, SessionTurnRead } from './domain
 // distinguish a validated pre-write refusal from an unknown commit outcome.
 
 const HISTORY_ROOT_KEY = 'history';
+const DISPLAY_ITEMS_PER_SLICE = 128;
 
 export type LoroSessionDataOptions = {
   sessionId: SessionId;
@@ -182,10 +184,7 @@ const latestRunStep = (items: unknown): SubagentRunItem[] => {
   return [];
 };
 
-const displayTurn = (
-  value: unknown,
-  readItems: (items: unknown) => unknown[]
-): SessionTurn | undefined => {
+const displayTurn = (value: unknown, items: unknown[]): SessionTurn | undefined => {
   if (
     !value ||
     typeof value !== 'object' ||
@@ -193,7 +192,7 @@ const displayTurn = (
     (isContainer(value) && value.kind() !== 'Map')
   )
     return undefined;
-  const turn = projectMap(value, { items: readItems });
+  const turn = projectMap(value, { items: () => items });
   return turn as unknown as SessionTurn;
 };
 
@@ -212,7 +211,8 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     displayLists.clear();
   };
   let displayOpCount = doc.opCount();
-  const readDisplayItem = (item: unknown): unknown => {
+  const readDisplayItem = (items: unknown, index: number): unknown => {
+    const item = listValueAt(items, index);
     if (readString(readField(item, 'type')) === 'subagent_task')
       return projectMap(item, {
         run: (run) => (run == null ? run : projectMap(run, { items: latestRunStep })),
@@ -220,36 +220,41 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     if (!isContainer(item)) return item;
     const cached = displayItems.get(item.id)?.deref();
     if (cached) return cached;
-    const value: unknown = item.toJSON();
+    // Repeated map.toJSON() is expensive on large snapshots. A one-slot
+    // range decodes only this item and never crosses a child task boundary.
+    const value = (items as LoroList).getRangeValue(index, index + 1)[0];
     if (value !== null && typeof value === 'object') {
       if (displayItems.has(item.id) || displayItems.size < 2048)
         displayItems.set(item.id, new WeakRef(value));
     }
     return value;
   };
-  const readDisplayItems = (items: unknown): unknown[] => {
+  function* readDisplayItems(items: unknown): Generator<void, unknown[]> {
     const key = isContainer(items) && items.kind() === 'List' ? items.id : undefined;
     const entry = key === undefined ? undefined : displayLists.get(key);
     const previous = entry?.value.deref();
     if (previous && entry && previous.length + entry.appended === readLength(items)) {
       if (entry.dirty.size === 0 && entry.appended === 0) return previous;
       const next = previous.slice();
-      for (const index of entry.dirty) next[index] = readDisplayItem(listValueAt(items, index));
+      for (const index of entry.dirty) next[index] = readDisplayItem(items, index);
       entry.dirty.clear();
       entry.appended = 0;
       entry.value = new WeakRef(next);
       return next;
     }
-    const next = Array.from({ length: readLength(items) }, (_, index) =>
-      readDisplayItem(listValueAt(items, index))
-    );
+    const length = readLength(items);
+    const next: unknown[] = [];
+    for (let index = 0; index < length; index++) {
+      if (index > 0 && index % DISPLAY_ITEMS_PER_SLICE === 0) yield;
+      next.push(readDisplayItem(items, index));
+    }
     if (key !== undefined) {
       if (!displayLists.has(key) && displayLists.size >= 64)
         displayLists.delete(displayLists.keys().next().value!);
       displayLists.set(key, { value: new WeakRef(next), dirty: new Set(), appended: 0 });
     }
     return next;
-  };
+  }
 
   const issuesOf = (error: HistoryWriteError) => error.issues;
   /**
@@ -674,6 +679,60 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
     };
   };
 
+  // Keep direct in-process reads synchronous. Only a cold, long list in a
+  // scheduled display read needs to cross an event-loop boundary.
+  function readTurnForDisplay(turnId: string): SessionTurnRead;
+  function readTurnForDisplay(
+    turnId: string,
+    work?: SessionDisplayReadWork
+  ): SessionTurnRead | Promise<SessionTurnRead>;
+  function readTurnForDisplay(
+    turnId: string,
+    work?: SessionDisplayReadWork
+  ): SessionTurnRead | Promise<SessionTurnRead> {
+    // Pending writes must invalidate without committing the caller's transaction.
+    const opCount = doc.opCount();
+    if (opCount !== displayOpCount) {
+      clearDisplayCache();
+      displayOpCount = opCount;
+    }
+    const position = locate(turnId);
+    if (position === undefined) return { state: 'missing' };
+    const value = list.get(position);
+    const projection = readDisplayItems(readField(value, 'items'));
+    const finish = (items: unknown[]): SessionTurnRead => {
+      const turn = displayTurn(value, items);
+      return turn ? { state: 'ready', turn } : { state: 'invalid' };
+    };
+    let step = projection.next();
+    if (step.done) return finish(step.value);
+    if (!work || doc.getPendingTxnLength() > 0) {
+      while (!step.done) step = projection.next();
+      return finish(step.value);
+    }
+
+    return (async (): Promise<SessionTurnRead> => {
+      // Never assemble a list from two revisions or publish a partial cache.
+      // Unrelated streaming turns must not restart an older turn's read.
+      let invalidated = false;
+      const unsubscribe = doc.subscribe((batch) => {
+        const scope = changeScopeOf(batch);
+        if (scope && (scope.structural || scope.positions.includes(position))) invalidated = true;
+      });
+      try {
+        do {
+          await work.yieldToEventLoop();
+          if (work.isCancelled()) return { state: 'unavailable', reason: 'incomplete' };
+          if (invalidated || doc.getPendingTxnLength() > 0) return readTurnForDisplay(turnId, work);
+          step = projection.next();
+        } while (!step.done);
+        return finish(step.value);
+      } finally {
+        unsubscribe();
+      }
+    })();
+  }
+
   const history = {
     readTurnOutput(userTurnId: string) {
       return selectTurnOutput(
@@ -719,18 +778,7 @@ export function createLoroSessionData(options: LoroSessionDataOptions) {
       const position = locate(turnId);
       return position === undefined ? { state: 'missing' } : readSlot(list, position);
     },
-    readTurnForDisplay(turnId: string): SessionTurnRead {
-      // Pending writes must invalidate without committing the caller's transaction.
-      const opCount = doc.opCount();
-      if (opCount !== displayOpCount) {
-        clearDisplayCache();
-        displayOpCount = opCount;
-      }
-      const position = locate(turnId);
-      if (position === undefined) return { state: 'missing' };
-      const turn = displayTurn(list.get(position), readDisplayItems);
-      return turn ? { state: 'ready', turn } : { state: 'invalid' };
-    },
+    readTurnForDisplay,
     readSubagentRun(
       turnId: string,
       rootSessionId: string,
